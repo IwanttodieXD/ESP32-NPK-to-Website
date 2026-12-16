@@ -39,8 +39,12 @@ Seven NPK fields are required. Ammonia is optional:
 Send the header `x-api-key: <DEVICE_API_KEY_VALUE>` with every POST. The server generates the
 timestamp; the device should not send one.
 
-`send_npk_example.ino` shows the HTTP helper only. Keep your existing RS485 reading code and call
-`sendSensorData(...)` with the real values. Never invent values for testing in production code.
+- `hairc2harvest_esp32.ino` is a complete, ready-to-flash sketch (Wi-Fi + RS485 Modbus read +
+  HTTP(S) POST). Confirm the RS485 register map/baud against your sensor datasheet before use.
+- `send_npk_example.ino` is the smaller HTTP helper only, if you prefer to keep your own RS485
+  reading code and just call `sendSensorData(...)` with real values.
+
+Never invent values for testing in production code.
 
 ## local LAN testing
 
