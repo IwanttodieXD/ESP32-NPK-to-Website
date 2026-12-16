@@ -74,6 +74,7 @@ export const api = {
   getSensorHistory: (params, signal) => request('/sensor-data/history', { params, signal }),
   getAmmoniaLatest: (signal) => request('/ammonia/latest', { signal }),
   getAmmoniaHistory: (params, signal) => request('/ammonia/history', { params, signal }),
-  getDeviceStatus: (signal) => request('/device/status', { signal }),
+  getDeviceStatus: async (signal) =>
+    (await request('/device/status', { signal })).data,
   getHealth: (signal) => request('/health', { signal, allowErrorResponse: true }),
 };
