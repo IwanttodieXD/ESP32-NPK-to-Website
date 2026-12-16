@@ -1,126 +1,80 @@
-/**
- * Hairc2Harvest - NodeMCU ESP32-S firmware
- *
- * Reads a 7-in-1 RS485 soil sensor (NPK + temperature + moisture + EC + pH)
- * and posts real readings to the Hairc2Harvest API.
- *
- * Scope: monitoring only. No heater, mixing motor, relay, exhaust fan control,
- * automatic certification, or compost quality decisions.
- *
- * Secrets:
- * - Keep your existing secrets.h macro names:
- *     API_URL_VALUE
- *     DEVICE_API_KEY_VALUE
- * - Copy esp32/secrets.example.h to esp32/secrets.h and fill in real values.
- * - Do not commit secrets.h.
- *
- * Libraries (Arduino IDE / PlatformIO):
- * - ArduinoJson (v6+)
- * - WiFi / WiFiClientSecure / HTTPClient are included with ESP32 Arduino core
- *
- * RS485 wiring (typical MAX485 / TTL-to-RS485 module):
- * - ESP32 GPIO17 (TX2) -> DI
- * - ESP32 GPIO16 (RX2) -> RO
- * - ESP32 GPIO4        -> DE and RE (tied together)
- * - VCC -> 3.3V or 5V (per your module)
- * - GND -> GND
- * - A/B  -> sensor A/B
- *
- * IMPORTANT:
- * - Register addresses, scaling, baud rate, and function code vary by sensor
- *   model. Confirm them against your sensor's datasheet before use.
- * - The defaults below match a common JXCT-style 7-in-1 RS485 soil sensor.
- * - Do not send fake test values in production.
- */
-
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
+#include <WebServer.h>
+#include <DNSServer.h>
 #include <HTTPClient.h>
-#include <ArduinoJson.h>
-#include "secrets.h"
+#include <secrets.h>
 
-// -----------------------------------------------------------------------------
-// Device / network
-// -----------------------------------------------------------------------------
-const char* WIFI_SSID     = "YOUR_WIFI_SSID";
-const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
+// =====================================================
+// ESP32 + 7-in-1 RS485 NPK SENSOR (7-REGISTER TEST)
+// Existing Wi-Fi portal and API retained exactly.
+// =====================================================
 
-const char* DEVICE_ID = "ESP32-001"; // Must match server DEVICE_ID
+// Wi-Fi setup hotspot
+const char* AP_SSID = "ESP32-Setup";
+const char* AP_PASSWORD = "12345678";
 
-// Paste the root CA certificate for your deployed HTTPS endpoint here.
-// For local HTTP LAN testing, use an http:// API_URL_VALUE and the code will
-// use plain WiFiClient (no certificate validation). Do NOT use setInsecure().
-const char* ROOT_CA = R"-----BEGIN CERTIFICATE-----
-PASTE_ROOT_CA_CERTIFICATE_HERE
------END CERTIFICATE-----";
+// Backend credentials remain in your existing secrets.h
+const char* API_URL = API_URL_VALUE;
+const char* DEVICE_API_KEY = DEVICE_API_KEY_VALUE;
+const char* DEVICE_ID = "ESP32-001";
 
-const unsigned long SEND_INTERVAL_MS = 15000;
-const unsigned long WIFI_RETRY_MS    = 5000;
-const unsigned long HTTP_TIMEOUT_MS  = 10000;
+// Automatic-direction TTL-to-RS485 converter wiring
+// ESP32 GPIO16 (RX2) <- converter RXD (TTL receive output)
+// ESP32 GPIO17 (TX2) -> converter TXD (TTL transmit input)
+// No DE/RE pins are exposed or controlled on this converter.
+static const int RS485_RX_PIN = 16;
+static const int RS485_TX_PIN = 17;
+static const uint32_t MODBUS_BAUD = 4800;
+static const uint8_t MODBUS_SLAVE_ID = 1;
 
-// -----------------------------------------------------------------------------
-// RS485 / Modbus (adjust to your sensor datasheet)
-// -----------------------------------------------------------------------------
-static const uint8_t  RS485_RX_PIN   = 16;   // RO
-static const uint8_t  RS485_TX_PIN   = 17;   // DI
-static const uint8_t  RS485_DE_RE_PIN = 4;   // DE+RE tied together
-static const uint32_t RS485_BAUD     = 4800; // Common: 4800 or 9600
-static const uint8_t  SENSOR_ADDR    = 0x01;
-static const uint8_t  MODBUS_FUNC    = 0x03; // 0x03 = Read Holding Registers
-static const uint16_t REG_START      = 0x0000;
-static const uint16_t REG_COUNT      = 7;    // moisture,temp,ec,ph,n,p,k
+// Seller example configuration for the 7-in-1 sensor: 0x0000, 7 registers.
+// This is a communication test; confirm the exact register map with the sensor manual.
+static const uint16_t SENSOR_START_REGISTER = 0x0000;
+static const uint16_t SENSOR_REGISTER_COUNT = 7;
 
-// Scaling for the default JXCT-style map. Change if your datasheet differs.
-static const float MOISTURE_SCALE = 0.1f;   // %RH
-static const float TEMP_SCALE     = 0.1f;   // deg C
-static const float EC_SCALE       = 1.0f;   // uS/cm
-static const float PH_SCALE       = 0.1f;   // pH
-static const float N_SCALE        = 1.0f;   // mg/kg
-static const float P_SCALE        = 1.0f;   // mg/kg
-static const float K_SCALE        = 1.0f;   // mg/kg
+// Timing
+const unsigned long SEND_INTERVAL_MS = 10000; // poll/upload every 10 seconds
+const unsigned long WIFI_TIMEOUT_MS = 15000;
+const unsigned long MODBUS_TIMEOUT_MS = 2000;
 
-// -----------------------------------------------------------------------------
-// Optional MQ-137 (NOT installed/calibrated by default)
-// -----------------------------------------------------------------------------
-// Leave disabled until the MQ-137 is physically installed, warmed up, and
-// calibrated. Never send raw ADC voltage as ammonia ppm.
-static const bool  MQ137_ENABLED = false;
-static const uint8_t MQ137_ADC_PIN = 34;    // ADC1 pin (input only)
-static const float MQ137_ADC_REF_V = 3.3f;
-static const int   MQ137_ADC_MAX   = 4095;
+WebServer server(80);
+DNSServer dnsServer;
+HardwareSerial RS485(2);
+const byte DNS_PORT = 53;
 
-// Placeholder conversion. Replace with your real calibration curve.
-float mq137PpmFromVoltage(float voltage) {
-  // TODO: replace with calibrated ppm calculation.
-  (void)voltage;
-  return NAN;
-}
+// State
+bool connecting = false;
+bool wifiWasConnected = false;
+unsigned long connectionStartTime = 0;
+unsigned long lastSendTime = 0;
+String attemptedSSID = "";
+String connectionMessage = "";
 
-// -----------------------------------------------------------------------------
-// Globals
-// -----------------------------------------------------------------------------
-HardwareSerial RS485Serial(2);
-unsigned long lastSendMs = 0;
-unsigned long lastWifiAttemptMs = 0;
+// Latest sensor values
+struct SoilReadings {
+  float moisture = NAN;
+  float temperatureC = NAN;
+  uint16_t conductivity = 0;
+  float pH = NAN;
+  uint16_t nitrogenRegister = 0;
+  uint16_t phosphorusRegister = 0;
+  uint16_t potassiumRegister = 0;
+  uint16_t salinity = 0;
+  uint16_t tds = 0;
+  bool valid = false;
+  unsigned long lastReadMs = 0;
+} soil;
 
-struct SoilReading {
-  float moisture;
-  float temperature;
-  float ec;
-  float ph;
-  float nitrogen;
-  float phosphorus;
-  float potassium;
-  bool valid;
-};
+// -------------------- Modbus helpers --------------------
 
-static uint16_t modbusCRC(const uint8_t* buf, size_t len) {
+uint16_t modbusCRC16(const uint8_t* data, size_t length) {
   uint16_t crc = 0xFFFF;
-  for (size_t i = 0; i < len; i++) {
-    crc ^= buf[i];
-    for (uint8_t b = 0; b < 8; b++) {
+  for (size_t pos = 0; pos < length; pos++) {
+    crc ^= (uint16_t)data[pos];
+    for (uint8_t i = 0; i < 8; i++) {
       if (crc & 0x0001) {
-        crc = (crc >> 1) ^ 0xA001;
+        crc >>= 1;
+        crc ^= 0xA001;
       } else {
         crc >>= 1;
       }
@@ -129,295 +83,420 @@ static uint16_t modbusCRC(const uint8_t* buf, size_t len) {
   return crc;
 }
 
-static void rs485TransmitMode(bool enable) {
-  digitalWrite(RS485_DE_RE_PIN, enable ? HIGH : LOW);
-  delayMicroseconds(200);
-}
+// Automatic-direction converter: no DE/RE GPIO control is required.
 
-static void flushRS485Input() {
-  while (RS485Serial.available()) {
-    (void)RS485Serial.read();
+bool readHoldingRegisters(uint8_t slave, uint16_t startAddress,
+                          uint16_t quantity, uint16_t* values) {
+  if (quantity == 0 || quantity > 20) return false;
+
+  uint8_t request[8];
+  request[0] = slave;
+  request[1] = 0x03; // Read Holding Registers
+  request[2] = highByte(startAddress);
+  request[3] = lowByte(startAddress);
+  request[4] = highByte(quantity);
+  request[5] = lowByte(quantity);
+
+  uint16_t crc = modbusCRC16(request, 6);
+  request[6] = lowByte(crc);
+  request[7] = highByte(crc);
+
+  while (RS485.available()) RS485.read();
+
+  // The converter handles RS485 transmit/receive direction automatically.
+  Serial.printf("Sending Modbus request: slave=%u, function=0x03, start=0x%04X, quantity=%u\n",
+                slave, startAddress, quantity);
+  RS485.write(request, sizeof(request));
+  RS485.flush();
+
+  const size_t expectedLength = 5 + (quantity * 2);
+  uint8_t response[64];
+  size_t received = 0;
+  unsigned long started = millis();
+  unsigned long lastByteAt = started;
+
+  // Read until the expected frame arrives, the overall timeout expires,
+  // or the line has been quiet briefly. This also exposes short exception
+  // replies (5 bytes) instead of hiding them as a 19-byte timeout.
+  while (millis() - started < MODBUS_TIMEOUT_MS && received < sizeof(response)) {
+    while (RS485.available() && received < sizeof(response)) {
+      response[received++] = (uint8_t)RS485.read();
+      lastByteAt = millis();
+    }
+    if (received > 0 && received >= expectedLength) break;
+    if (received > 0 && millis() - lastByteAt >= 50) break;
+    delay(1);
   }
+
+  Serial.printf("Received %u byte(s); expected normal response: %u bytes\n",
+                (unsigned)received, (unsigned)expectedLength);
+  if (received > 0) {
+    Serial.print("Raw response bytes: ");
+    for (size_t i = 0; i < received; i++) {
+      if (response[i] < 0x10) Serial.print('0');
+      Serial.print(response[i], HEX);
+      Serial.print(' ');
+    }
+    Serial.println();
+  }
+
+  if (received == 5 && response[0] == slave && response[1] == 0x83) {
+    Serial.printf("Modbus exception response. Exception code: 0x%02X\n", response[2]);
+    uint16_t exceptionCRC = (uint16_t)response[3] | ((uint16_t)response[4] << 8);
+    if (modbusCRC16(response, 3) != exceptionCRC) Serial.println("Exception response CRC is invalid.");
+    return false;
+  }
+
+  if (received != expectedLength) {
+    Serial.printf("Modbus timeout/length error: received %u of %u bytes\n",
+                  (unsigned)received, (unsigned)expectedLength);
+    return false;
+  }
+
+  if (response[0] != slave || response[1] != 0x03 ||
+      response[2] != quantity * 2) {
+    Serial.println("Modbus response header/byte-count mismatch.");
+    return false;
+  }
+
+  uint16_t receivedCRC =
+    (uint16_t)response[received - 2] |
+    ((uint16_t)response[received - 1] << 8);
+  uint16_t calculatedCRC = modbusCRC16(response, received - 2);
+
+  if (receivedCRC != calculatedCRC) {
+    Serial.println("Modbus CRC error. Check A/B wiring and signal quality.");
+    return false;
+  }
+
+  Serial.print("Raw Modbus response: ");
+  for (size_t i = 0; i < received; i++) {
+    if (response[i] < 0x10) Serial.print('0');
+    Serial.print(response[i], HEX);
+    Serial.print(' ');
+  }
+  Serial.println();
+
+  for (uint16_t i = 0; i < quantity; i++) {
+    size_t index = 3 + (i * 2);
+    values[i] = ((uint16_t)response[index] << 8) | response[index + 1];
+  }
+
+  return true;
 }
 
-static bool modbusReadRegisters(uint8_t addr, uint8_t func, uint16_t startReg,
-                                uint16_t count, uint16_t* outRegs) {
-  uint8_t frame[8];
-  frame[0] = addr;
-  frame[1] = func;
-  frame[2] = (startReg >> 8) & 0xFF;
-  frame[3] = startReg & 0xFF;
-  frame[4] = (count >> 8) & 0xFF;
-  frame[5] = count & 0xFF;
-  uint16_t crc = modbusCRC(frame, 6);
-  frame[6] = crc & 0xFF;         // CRC low byte first
-  frame[7] = (crc >> 8) & 0xFF;   // CRC high byte
+bool readSoilSensor() {
+  uint16_t registers[SENSOR_REGISTER_COUNT];
 
-  flushRS485Input();
-  rs485TransmitMode(true);
-  RS485Serial.write(frame, sizeof(frame));
-  RS485Serial.flush();
-  rs485TransmitMode(false);
+  if (!readHoldingRegisters(MODBUS_SLAVE_ID, SENSOR_START_REGISTER,
+                            SENSOR_REGISTER_COUNT, registers)) {
+    soil.valid = false;
+    Serial.println("NPK read failed. No new values will be uploaded.");
+    return false;
+  }
 
-  const size_t expected = 5 + (size_t)count * 2; // addr,func,byteCount,data...,crc
-  uint8_t resp[5 + 2 * 20];
-  if (count > 20) return false;
+  // Provisional decoding based on the previously discussed seller example.
+  // Verify the exact register map/scaling against the manual for your exact probe.
+  soil.moisture = registers[0] / 10.0f;
+  soil.temperatureC = (int16_t)registers[1] / 10.0f;
+  soil.conductivity = registers[2];
+  soil.pH = registers[3] / 10.0f;
+  soil.nitrogenRegister = registers[4];
+  soil.phosphorusRegister = registers[5];
+  soil.potassiumRegister = registers[6];
+  soil.valid = true;
+  soil.lastReadMs = millis();
 
-  const unsigned long deadline = millis() + 1000;
-  size_t idx = 0;
-  while (millis() < deadline && idx < expected) {
-    if (RS485Serial.available()) {
-      resp[idx++] = (uint8_t)RS485Serial.read();
+  Serial.println("\n--- NPK SENSOR RAW REGISTER VALUES ---");
+  for (uint8_t i = 0; i < SENSOR_REGISTER_COUNT; i++) {
+    Serial.printf("Register %u (0x%04X): %u / 0x%04X\n",
+                  i, SENSOR_START_REGISTER + i, registers[i], registers[i]);
+  }
+  Serial.println("\n--- PROVISIONALLY DECODED VALUES ---");
+  Serial.printf("Moisture: %.1f %%\n", soil.moisture);
+  Serial.printf("Temperature: %.1f C\n", soil.temperatureC);
+  Serial.printf("Conductivity raw: %u\n", soil.conductivity);
+  Serial.printf("pH: %.1f\n", soil.pH);
+  Serial.printf("N register: %u\n", soil.nitrogenRegister);
+  Serial.printf("P register: %u\n", soil.phosphorusRegister);
+  Serial.printf("K register: %u\n", soil.potassiumRegister);
+  return true;
+}
+
+// -------------------- Wi-Fi portal HTML --------------------
+
+String getWiFiForm(String message = "") {
+  String html = R"rawliteral(
+<!DOCTYPE html><html><head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 Wi-Fi Setup</title>
+<style>
+body{font-family:Arial;background:#f2f4f7;margin:0;padding:20px}
+.container{max-width:400px;margin:50px auto;background:white;padding:25px;border-radius:12px;box-shadow:0 3px 12px #0001}
+input,button{width:100%;padding:12px;margin:10px 0;box-sizing:border-box;border-radius:6px}
+input{border:1px solid #ccc}button{background:#2563eb;color:white;border:0}
+.error{background:#fee2e2;color:#991b1b;padding:10px;border-radius:6px}
+</style></head><body><div class="container">
+<h2>ESP32 Wi-Fi Setup</h2><p>Connect your ESP32 to your Wi-Fi network.</p>
+)rawliteral";
+  if (message.length()) html += "<div class='error'>" + message + "</div>";
+  html += R"rawliteral(
+<form action="/connect" method="POST">
+<label>Wi-Fi Name (SSID)</label>
+<input type="text" name="ssid" placeholder="Enter Wi-Fi name" required>
+<label>Wi-Fi Password</label>
+<input type="password" name="password" placeholder="Enter Wi-Fi password" required>
+<button type="submit">Connect</button></form>
+<p style="color:#666;text-align:center;font-size:13px">ESP32 Wireless Setup Portal</p>
+</div></body></html>)rawliteral";
+  return html;
+}
+
+void handleCaptivePortal() {
+  server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/", true);
+  server.send(302, "text/plain", "");
+}
+
+void handleRoot() {
+  if (WiFi.status() == WL_CONNECTED) {
+    server.sendHeader("Location", "/status");
+    server.send(302, "text/plain", "");
+    return;
+  }
+  server.send(200, "text/html", getWiFiForm(connectionMessage));
+}
+
+void handleConnect() {
+  if (connecting) {
+    server.send(409, "text/html", getWiFiForm("A connection attempt is already in progress."));
+    return;
+  }
+
+  String ssid = server.arg("ssid");
+  String password = server.arg("password");
+  ssid.trim();
+
+  if (!ssid.length()) {
+    server.send(400, "text/html", getWiFiForm("Please enter a Wi-Fi network name."));
+    return;
+  }
+  if (!password.length()) {
+    server.send(400, "text/html", getWiFiForm("Password is required."));
+    return;
+  }
+
+  attemptedSSID = ssid;
+  connectionMessage = "";
+  wifiWasConnected = false;
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.disconnect(false, false);
+  delay(100);
+  WiFi.begin(ssid.c_str(), password.c_str());
+
+  connecting = true;
+  connectionStartTime = millis();
+
+  server.send(200, "text/html", R"rawliteral(
+<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="2;url=/result"><title>Connecting</title></head>
+<body style="font-family:Arial;text-align:center;padding:40px">
+<h2>Connecting to Wi-Fi...</h2><p>Please wait.</p><a href="/result">Check status</a>
+</body></html>)rawliteral");
+}
+
+void handleResult() {
+  if (connecting) {
+    server.send(200, "text/html", R"rawliteral(
+<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="2"></head>
+<body style="font-family:Arial;text-align:center;padding:40px"><h2>Still connecting...</h2><p>Please wait.</p></body></html>)rawliteral");
+    return;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    server.sendHeader("Location", "/status");
+    server.send(302, "text/plain", "");
+    return;
+  }
+  server.send(200, "text/html", getWiFiForm(connectionMessage));
+}
+
+bool checkInternet() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  HTTPClient http;
+  http.setConnectTimeout(1000);
+  http.setTimeout(1000);
+  http.begin("http://connectivitycheck.gstatic.com/generate_204");
+  int code = http.GET();
+  http.end();
+  return code == 204;
+}
+
+String soilStatusHTML() {
+  if (!soil.valid) return "<p>Sensor: <b>Waiting for valid Modbus reading</b></p>";
+  String s;
+  s += "<p>Soil moisture: " + String(soil.moisture, 1) + " %</p>";
+  s += "<p>Soil temperature: " + String(soil.temperatureC, 1) + " C</p>";
+  s += "<p>Conductivity: " + String(soil.conductivity) + " uS/cm</p>";
+  s += "<p>Soil pH: " + String(soil.pH, 1) + "</p>";
+  s += "<p>N register: " + String(soil.nitrogenRegister) + "</p>";
+  s += "<p>P register: " + String(soil.phosphorusRegister) + "</p>";
+  s += "<p>K register: " + String(soil.potassiumRegister) + "</p>";
+  s += "<small>N/P/K are displayed as raw register values until the exact sensor register map is confirmed.</small>";
+  return s;
+}
+
+void handleStatus() {
+  if (WiFi.status() != WL_CONNECTED) {
+    server.sendHeader("Location", "/");
+    server.send(302, "text/plain", "");
+    return;
+  }
+
+  bool internet = checkInternet();
+  String html = R"rawliteral(
+<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="15"><title>ESP32 Status</title>
+<style>body{font-family:Arial;background:#f2f4f7;padding:20px}.box{max-width:420px;margin:30px auto;background:white;padding:24px;border-radius:12px}
+button{width:100%;padding:12px;background:#dc2626;color:white;border:0;border-radius:6px;margin-top:16px}</style>
+</head><body><div class="box"><h2>Wi-Fi Connection Status</h2>
+<p><b>Wi-Fi:</b> Connected</p><p><b>Network:</b> )rawliteral";
+  html += WiFi.SSID();
+  html += "</p><p><b>IP:</b> " + WiFi.localIP().toString() + "</p><p><b>Internet:</b> ";
+  html += internet ? "Connected" : "No Internet";
+  html += "</p><hr><h3>NPK Soil Sensor</h3>";
+  html += soilStatusHTML();
+  html += R"rawliteral(
+<form action="/disconnect" method="POST"><button type="submit">Disconnect Wi-Fi</button></form>
+</div></body></html>)rawliteral";
+  server.send(200, "text/html", html);
+}
+
+void handleDisconnect() {
+  WiFi.disconnect(false, false);
+  connecting = false;
+  wifiWasConnected = false;
+  connectionMessage = "";
+  WiFi.mode(WIFI_AP_STA);
+  server.sendHeader("Location", "/");
+  server.send(303, "text/plain", "Disconnected");
+}
+
+void startWebServer() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  IPAddress apIP = WiFi.softAPIP();
+  dnsServer.start(DNS_PORT, "*", apIP);
+
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/connect", HTTP_POST, handleConnect);
+  server.on("/result", HTTP_GET, handleResult);
+  server.on("/status", HTTP_GET, handleStatus);
+  server.on("/disconnect", HTTP_POST, handleDisconnect);
+  server.on("/generate_204", HTTP_GET, handleCaptivePortal);
+  server.on("/gen_204", HTTP_GET, handleCaptivePortal);
+  server.on("/hotspot-detect.html", HTTP_GET, handleCaptivePortal);
+  server.on("/library/test/success.html", HTTP_GET, handleCaptivePortal);
+  server.on("/connecttest.txt", HTTP_GET, handleCaptivePortal);
+  server.on("/ncsi.txt", HTTP_GET, handleCaptivePortal);
+  server.on("/redirect", HTTP_GET, handleCaptivePortal);
+  server.onNotFound(handleCaptivePortal);
+  server.begin();
+
+  Serial.println("\nESP32 Setup Hotspot Started!");
+  Serial.printf("Hotspot: %s\n", AP_SSID);
+  Serial.printf("Hotspot IP: %s\n", apIP.toString().c_str());
+}
+
+// -------------------- Backend upload --------------------
+
+void sendSoilReadings() {
+  if (WiFi.status() != WL_CONNECTED || !soil.valid) return;
+
+  HTTPClient http;
+  http.setConnectTimeout(2000);
+  http.setTimeout(2000);
+  http.begin(API_URL);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("x-api-key", DEVICE_API_KEY);
+
+  // N/P/K are sent as raw register values with explicit names.
+  // Do not interpret them as live nutrient measurements unless verified.
+  String payload = "{";
+  payload += "\"deviceId\":\"" + String(DEVICE_ID) + "\",";
+  payload += "\"soilMoisture\":" + String(soil.moisture, 1) + ",";
+  payload += "\"soilTemperatureC\":" + String(soil.temperatureC, 1) + ",";
+  payload += "\"conductivity\":" + String(soil.conductivity) + ",";
+  payload += "\"soilPH\":" + String(soil.pH, 1) + ",";
+  payload += "\"nitrogenRegisterValue\":" + String(soil.nitrogenRegister) + ",";
+  payload += "\"phosphorusRegisterValue\":" + String(soil.phosphorusRegister) + ",";
+  payload += "\"potassiumRegisterValue\":" + String(soil.potassiumRegister);
+  payload += "}";
+
+  int httpCode = http.POST(payload);
+  Serial.println("\nSoil data upload");
+  Serial.println(payload);
+  Serial.printf("HTTP status: %d\n", httpCode);
+  if (httpCode > 0) Serial.println(http.getString());
+  else Serial.println("Backend connection failed.");
+  http.end();
+}
+
+// -------------------- Wi-Fi state --------------------
+
+void updateWiFiConnection() {
+  if (connecting) {
+    if (WiFi.status() == WL_CONNECTED) {
+      connecting = false;
+      wifiWasConnected = true;
+      connectionMessage = "";
+      Serial.println("\nWi-Fi Connected!");
+      Serial.printf("Router: %s\n", WiFi.SSID().c_str());
+      Serial.printf("IP: %s\n", WiFi.localIP().toString().c_str());
+    } else if (millis() - connectionStartTime >= WIFI_TIMEOUT_MS) {
+      connecting = false;
+      WiFi.disconnect(false, false);
+      connectionMessage = "Unable to connect. Check your Wi-Fi password, network name, and signal.";
+      Serial.println("Wi-Fi connection timed out.");
     }
   }
 
-  if (idx != expected) {
-    Serial.print("RS485 timeout/short response. bytes=");
-    Serial.println((int)idx);
-    return false;
+  if (wifiWasConnected && WiFi.status() != WL_CONNECTED) {
+    wifiWasConnected = false;
+    Serial.println("Router Wi-Fi disconnected.");
   }
-
-  uint16_t respCrc = (uint16_t)resp[expected - 2] | ((uint16_t)resp[expected - 1] << 8);
-  uint16_t calcCrc = modbusCRC(resp, expected - 2);
-  if (respCrc != calcCrc) {
-    Serial.println("RS485 CRC mismatch.");
-    return false;
-  }
-  if (resp[0] != addr || resp[1] != func) {
-    Serial.println("RS485 unexpected address/function.");
-    return false;
-  }
-  if (resp[2] != count * 2) {
-    Serial.println("RS485 unexpected byte count.");
-    return false;
-  }
-
-  for (uint16_t i = 0; i < count; i++) {
-    outRegs[i] = ((uint16_t)resp[3 + i * 2] << 8) | (uint16_t)resp[4 + i * 2];
-  }
-  return true;
-}
-
-static float decodeSignedTemp(uint16_t raw, float scale) {
-  // Some sensors encode negative temperatures as signed 16-bit.
-  int16_t s = (int16_t)raw;
-  return (float)s * scale;
-}
-
-static SoilReading readSoilSensor() {
-  SoilReading r;
-  r.valid = false;
-
-  uint16_t regs[REG_COUNT] = {0};
-  if (!modbusReadRegisters(SENSOR_ADDR, MODBUS_FUNC, REG_START, REG_COUNT, regs)) {
-    return r;
-  }
-
-  // Default JXCT-style mapping:
-  //   0 moisture, 1 temperature, 2 EC, 3 pH, 4 N, 5 P, 6 K
-  // Adjust indices/scaling for your sensor datasheet if needed.
-  r.moisture    = regs[0] * MOISTURE_SCALE;
-  r.temperature = decodeSignedTemp(regs[1], TEMP_SCALE);
-  r.ec          = regs[2] * EC_SCALE;
-  r.ph          = regs[3] * PH_SCALE;
-  r.nitrogen    = regs[4] * N_SCALE;
-  r.phosphorus  = regs[5] * P_SCALE;
-  r.potassium   = regs[6] * K_SCALE;
-  r.valid = true;
-
-  return r;
-}
-
-static bool isHttpUrl(const char* url) {
-  return strncmp(url, "http://", 7) == 0;
-}
-
-static bool isHttpsUrl(const char* url) {
-  return strncmp(url, "https://", 8) == 0;
-}
-
-static void connectWiFiIfNeeded() {
-  if (WiFi.status() == WL_CONNECTED) return;
-  if (millis() - lastWifiAttemptMs < WIFI_RETRY_MS) return;
-  lastWifiAttemptMs = millis();
-
-  Serial.print("Connecting to Wi-Fi: ");
-  Serial.println(WIFI_SSID);
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-}
-
-static void printWiFiStatus() {
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("Wi-Fi connected. IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("Wi-Fi not connected.");
-  }
-}
-
-static bool readAmmoniaPpm(float* outPpm) {
-  if (!MQ137_ENABLED || outPpm == nullptr) return false;
-
-  // Average a few ADC samples for stability.
-  const int samples = 10;
-  uint32_t sum = 0;
-  for (int i = 0; i < samples; i++) {
-    sum += (uint32_t)analogRead(MQ137_ADC_PIN);
-    delay(10);
-  }
-  float raw = (float)sum / (float)samples;
-  float voltage = (raw / (float)MQ137_ADC_MAX) * MQ137_ADC_REF_V;
-
-  float ppm = mq137PpmFromVoltage(voltage);
-  if (!isfinite(ppm)) {
-    Serial.println("MQ-137 enabled but not calibrated; ammonia will not be sent.");
-    return false;
-  }
-
-  *outPpm = ppm;
-  return true;
-}
-
-static bool sendSensorData(const SoilReading& soil, const float* ammoniaPpm = nullptr) {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Wi-Fi not connected; transmission skipped.");
-    return false;
-  }
-
-  if (!isHttpUrl(API_URL_VALUE) && !isHttpsUrl(API_URL_VALUE)) {
-    Serial.println("Invalid API_URL_VALUE (must start with http:// or https://).");
-    return false;
-  }
-
-  WiFiClient plainClient;
-  WiFiClientSecure secureClient;
-  HTTPClient http;
-  bool began = false;
-
-  if (isHttpsUrl(API_URL_VALUE)) {
-    secureClient.setTimeout(HTTP_TIMEOUT_MS / 1000);
-    secureClient.setCACert(ROOT_CA); // Real certificate validation.
-    began = http.begin(secureClient, API_URL_VALUE);
-  } else {
-    // For local LAN testing only (http://...).
-    plainClient.setTimeout(HTTP_TIMEOUT_MS / 1000);
-    began = http.begin(plainClient, API_URL_VALUE);
-  }
-
-  if (!began) {
-    Serial.println("HTTP begin failed.");
-    return false;
-  }
-
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("x-api-key", DEVICE_API_KEY_VALUE); // Must match server DEVICE_API_KEY
-
-  StaticJsonDocument<384> doc;
-  doc["deviceId"] = DEVICE_ID;
-  doc["temperature"] = soil.temperature;
-  doc["moisture"] = soil.moisture;
-  doc["ec"] = soil.ec;
-  doc["ph"] = soil.ph;
-  doc["nitrogen"] = soil.nitrogen;
-  doc["phosphorus"] = soil.phosphorus;
-  doc["potassium"] = soil.potassium;
-
-  // Optional: only include when a calibrated MQ-137 ppm value is available.
-  if (ammoniaPpm != nullptr && isfinite(*ammoniaPpm)) {
-    doc["ammonia"] = *ammoniaPpm;
-  }
-
-  String payload;
-  serializeJson(doc, payload);
-
-  Serial.print("POST ");
-  Serial.println(API_URL_VALUE);
-  Serial.print("Payload: ");
-  Serial.println(payload);
-
-  int httpCode = http.POST(payload);
-  String response = http.getString();
-  http.end();
-
-  Serial.print("HTTP status: ");
-  Serial.println(httpCode);
-  if (response.length() > 0) {
-    Serial.print("Response: ");
-    Serial.println(response);
-  }
-
-  // Only a 2xx response counts as successful transmission.
-  return httpCode >= 200 && httpCode < 300;
-}
-
-static void printReading(const SoilReading& soil, const float* ammoniaPpm) {
-  Serial.println("---- Soil reading ----");
-  Serial.print("Temperature (C): "); Serial.println(soil.temperature, 2);
-  Serial.print("Moisture (%):    "); Serial.println(soil.moisture, 2);
-  Serial.print("EC (uS/cm):      "); Serial.println(soil.ec, 2);
-  Serial.print("pH:              "); Serial.println(soil.ph, 2);
-  Serial.print("Nitrogen (mg/kg):"); Serial.println(soil.nitrogen, 2);
-  Serial.print("Phosphorus:      "); Serial.println(soil.phosphorus, 2);
-  Serial.print("Potassium:       "); Serial.println(soil.potassium, 2);
-  if (ammoniaPpm != nullptr && isfinite(*ammoniaPpm)) {
-    Serial.print("Ammonia (ppm):   "); Serial.println(*ammoniaPpm, 2);
-  } else {
-    Serial.println("Ammonia (ppm):   (not available / not sent)");
-  }
-  Serial.println("----------------------");
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(300);
+  delay(800);
+  Serial.println("\nStarting Hairc2Harvest NPK 7-register test...");
 
-  pinMode(RS485_DE_RE_PIN, OUTPUT);
-  rs485TransmitMode(false);
+  // Automatic-direction converter: do not configure a DE/RE GPIO.
+  RS485.begin(MODBUS_BAUD, SERIAL_8N1, RS485_RX_PIN, RS485_TX_PIN);
 
-  RS485Serial.begin(RS485_BAUD, SERIAL_8N1, RS485_RX_PIN, RS485_TX_PIN);
-  delay(200);
+  Serial.printf("Modbus UART2 started: %lu baud, 8N1, slave ID %u\n",
+                (unsigned long)MODBUS_BAUD, MODBUS_SLAVE_ID);
+  Serial.printf("Modbus function: 0x03, start register: 0x%04X, register count: %u\n",
+                SENSOR_START_REGISTER, SENSOR_REGISTER_COUNT);
+  Serial.printf("Expected response length: %u bytes; response timeout: %lu ms\n",
+                5 + (SENSOR_REGISTER_COUNT * 2), MODBUS_TIMEOUT_MS);
+  Serial.println("Test configuration: 4800 baud, slave 1, function 0x03, start 0x0000, 7 registers.");
+  Serial.println("Converter mode: automatic direction (no DE/RE GPIO)");
 
-  if (MQ137_ENABLED) {
-    analogReadResolution(12);
-    // MQ-137 needs warm-up and calibration before any ppm value is trustworthy.
-    Serial.println("MQ-137 enabled: ensure warm-up and calibration before use.");
-  }
-
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.println("Hairc2Harvest ESP32 starting...");
-  printWiFiStatus();
+  startWebServer();
+  Serial.println("System Ready!");
 }
 
 void loop() {
-  connectWiFiIfNeeded();
+  dnsServer.processNextRequest();
+  server.handleClient();
+  updateWiFiConnection();
 
-  if (millis() - lastSendMs < SEND_INTERVAL_MS) {
-    delay(10);
-    return;
-  }
-  lastSendMs = millis();
-
-  SoilReading soil = readSoilSensor();
-  if (!soil.valid) {
-    Serial.println("Failed to read RS485 soil sensor; no data sent.");
-    return;
-  }
-
-  float ammoniaPpm = NAN;
-  float* ammoniaPtr = nullptr;
-  if (readAmmoniaPpm(&ammoniaPpm)) {
-    ammoniaPtr = &ammoniaPpm;
-  }
-
-  printReading(soil, ammoniaPtr);
-
-  bool ok = sendSensorData(soil, ammoniaPtr);
-  if (ok) {
-    Serial.println("Transmission successful (server stored the reading).");
-  } else {
-    Serial.println("Transmission failed.");
+  // Read the sensor periodically even without router Wi-Fi.
+  if (millis() - lastSendTime >= SEND_INTERVAL_MS) {
+    lastSendTime = millis();
+    if (readSoilSensor() && WiFi.status() == WL_CONNECTED && !connecting) {
+      sendSoilReadings();
+    }
   }
 }
