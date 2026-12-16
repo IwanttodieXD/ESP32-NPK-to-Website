@@ -1,0 +1,30 @@
+{
+  "name": "hairc2harvest",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Hairc2Harvest - IoT Smart Curing Bin monitoring prototype (ESP32 + Vercel + MongoDB Atlas)",
+  "scripts": {
+    "dev": "node server/local.js",
+    "dev:api": "node server/local.js",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "dev:all": "concurrently -k \"npm run dev:api\" \"npm run dev:frontend\"",
+    "start": "node server/local.js",
+    "build": "npm --prefix frontend run build",
+    "test": "node --test tests/unit/*.test.js",
+    "test:integration": "node --test tests/integration/*.test.js",
+    "test:all": "node --test tests/unit/*.test.js tests/integration/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "mongoose": "^9.13.6"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "mongodb-memory-server": "^12.0.0"
+  }
+}

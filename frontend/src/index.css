@@ -1,0 +1,44 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    @apply bg-offwhite text-charcoal font-sans antialiased;
+    margin: 0;
+    min-width: 320px;
+  }
+
+  ::selection {
+    @apply bg-forest/15 text-forest;
+  }
+}
+
+@layer components {
+  .h2-card {
+    @apply rounded-card border border-line bg-white shadow-card;
+  }
+
+  .h2-label {
+    @apply text-xs font-medium uppercase tracking-wide text-muted;
+  }
+
+  .h2-input {
+    @apply w-full rounded-card border border-line bg-white px-3 py-2 text-sm text-charcoal
+           outline-none transition-colors placeholder:text-muted/70
+           focus:border-forest focus:ring-1 focus:ring-forest/30;
+  }
+
+  .h2-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .h2-scroll::-webkit-scrollbar-thumb {
+    @apply rounded bg-line;
+  }
+}
