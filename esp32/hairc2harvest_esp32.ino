@@ -18,13 +18,16 @@
  * - ArduinoJson (v6+)
  * - WiFi / WiFiClientSecure / HTTPClient are included with ESP32 Arduino core
  *
- * RS485 wiring (typical MAX485 / TTL-to-RS485 module):
- * - ESP32 GPIO17 (TX2) -> DI
- * - ESP32 GPIO16 (RX2) -> RO
- * - ESP32 GPIO4        -> DE and RE (tied together)
- * - VCC -> 3.3V or 5V (per your module)
- * - GND -> GND
- * - A/B  -> sensor A/B
+ * RS485 wiring (automatic-direction MAX3485 module):
+ * - ESP32 GPIO17 (TX2) -> module TXD
+ * - ESP32 GPIO16 (RX2) -> module RXD
+ * - Module VCC -> ESP32 3.3V; grounds must be common
+ * - Module D+/A and D-/B -> sensor A and B (swap if there is no response)
+ * - No DE/RE GPIO connection is needed.
+ *
+ * The soil sensor is rated 5-30V; power it from the regulated 5V supply, not
+ * the ESP32 3.3V pin. Do not connect USB and external 5V simultaneously unless
+ * the board supports safe dual powering.
  *
  * IMPORTANT:
  * - Register addresses, scaling, baud rate, and function code vary by sensor
@@ -50,9 +53,11 @@ const char* DEVICE_ID = "ESP32-001"; // Must match server DEVICE_ID
 // Paste the root CA certificate for your deployed HTTPS endpoint here.
 // For local HTTP LAN testing, use an http:// API_URL_VALUE and the code will
 // use plain WiFiClient (no certificate validation). Do NOT use setInsecure().
-const char* ROOT_CA = R"-----BEGIN CERTIFICATE-----
+const char* ROOT_CA = R"cert(
+-----BEGIN CERTIFICATE-----
 PASTE_ROOT_CA_CERTIFICATE_HERE
------END CERTIFICATE-----";
+-----END CERTIFICATE-----
+)cert";
 
 const unsigned long SEND_INTERVAL_MS = 15000;
 const unsigned long WIFI_RETRY_MS    = 5000;
@@ -61,13 +66,14 @@ const unsigned long HTTP_TIMEOUT_MS  = 10000;
 // -----------------------------------------------------------------------------
 // RS485 / Modbus (adjust to your sensor datasheet)
 // -----------------------------------------------------------------------------
-static const uint8_t  RS485_RX_PIN   = 16;   // RO
-static const uint8_t  RS485_TX_PIN   = 17;   // DI
-static const uint8_t  RS485_DE_RE_PIN = 4;   // DE+RE tied together
-static const uint32_t RS485_BAUD     = 4800; // Common: 4800 or 9600
+static const uint8_t  RS485_RX_PIN   = 16;   // Module RXD
+static const uint8_t  RS485_TX_PIN   = 17;   // Module TXD
+static const uint32_t RS485_BAUD     = 4800; // Seller example; verify sensor settings
 static const uint8_t  SENSOR_ADDR    = 0x01;
 static const uint8_t  MODBUS_FUNC    = 0x03; // 0x03 = Read Holding Registers
 static const uint16_t REG_START      = 0x0000;
+// Seller example uses seven registers (19-byte Modbus response); confirm the
+// actual model's register map/count before relying on decoded measurements.
 static const uint16_t REG_COUNT      = 7;    // moisture,temp,ec,ph,n,p,k
 
 // Scaling for the default JXCT-style map. Change if your datasheet differs.
@@ -82,8 +88,10 @@ static const float K_SCALE        = 1.0f;   // mg/kg
 // -----------------------------------------------------------------------------
 // Optional MQ-137 (NOT installed/calibrated by default)
 // -----------------------------------------------------------------------------
-// Leave disabled until the MQ-137 is physically installed, warmed up, and
-// calibrated. Never send raw ADC voltage as ammonia ppm.
+// Leave disabled until the MQ-137 is installed, warmed up, and calibrated.
+// GPIO34 must only receive a safe divided voltage: use 10k from module AO to
+// GPIO34 and 15k from GPIO34 to GND if AO can reach 5V. Never send raw ADC
+// voltage as ammonia ppm.
 static const bool  MQ137_ENABLED = false;
 static const uint8_t MQ137_ADC_PIN = 34;    // ADC1 pin (input only)
 static const float MQ137_ADC_REF_V = 3.3f;
@@ -129,11 +137,6 @@ static uint16_t modbusCRC(const uint8_t* buf, size_t len) {
   return crc;
 }
 
-static void rs485TransmitMode(bool enable) {
-  digitalWrite(RS485_DE_RE_PIN, enable ? HIGH : LOW);
-  delayMicroseconds(200);
-}
-
 static void flushRS485Input() {
   while (RS485Serial.available()) {
     (void)RS485Serial.read();
@@ -154,10 +157,8 @@ static bool modbusReadRegisters(uint8_t addr, uint8_t func, uint16_t startReg,
   frame[7] = (crc >> 8) & 0xFF;   // CRC high byte
 
   flushRS485Input();
-  rs485TransmitMode(true);
   RS485Serial.write(frame, sizeof(frame));
   RS485Serial.flush();
-  rs485TransmitMode(false);
 
   const size_t expected = 5 + (size_t)count * 2; // addr,func,byteCount,data...,crc
   uint8_t resp[5 + 2 * 20];
@@ -372,9 +373,6 @@ static void printReading(const SoilReading& soil, const float* ammoniaPpm) {
 void setup() {
   Serial.begin(115200);
   delay(300);
-
-  pinMode(RS485_DE_RE_PIN, OUTPUT);
-  rs485TransmitMode(false);
 
   RS485Serial.begin(RS485_BAUD, SERIAL_8N1, RS485_RX_PIN, RS485_TX_PIN);
   delay(200);

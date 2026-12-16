@@ -1,5 +1,25 @@
 # ESP32 connection (NodeMCU ESP32-S)
 
+## Selected hardware and wiring
+
+- **Controller:** NodeMCU ESP32-S; UART2 RX GPIO16, TX GPIO17 (8N1).
+- **Soil sensor:** 7-in-1 RS485 sensor powered from the regulated 5V supply
+  (sensor rating 5–30V). The 4800 baud, slave ID 1, and seven-register map in
+  the sketch are seller examples and must be confirmed for the exact sensor.
+- **RS485 converter:** automatic-direction MAX3485 powered from 3.3V. Connect
+  converter TXD to ESP32 GPIO17, RXD to GPIO16, D+/A to sensor A, and D-/B to
+  sensor B. Tie grounds together; no DE/RE GPIO is used. Swap A/B if the sensor
+  does not respond.
+- **MQ-137:** not installed. GPIO34 is reserved for its analog output, but the
+  firmware leaves ammonia acquisition disabled and sends no ammonia until a
+  real, calibrated ppm value is available. If AO can exceed 3.3V, use a
+  divider (10k from AO to GPIO34, 15k from GPIO34 to GND) and verify the actual
+  module output before connecting it. Never connect a 5V analog output
+  directly to an ESP32 pin.
+- Use a common ground. Confirm the MQ-137 module's current draw before relying
+  on the 5V/3A supply, and do not connect USB and external 5V simultaneously
+  unless the board supports safe dual powering.
+
 ## Keep your existing configuration
 
 Your existing `secrets.h` already defines:
@@ -39,8 +59,9 @@ Seven NPK fields are required. Ammonia is optional:
 Send the header `x-api-key: <DEVICE_API_KEY_VALUE>` with every POST. The server generates the
 timestamp; the device should not send one.
 
-- `hairc2harvest_esp32.ino` is a complete, ready-to-flash sketch (Wi-Fi + RS485 Modbus read +
-  HTTP(S) POST). Confirm the RS485 register map/baud against your sensor datasheet before use.
+- `hairc2harvest_esp32.ino` is the firmware sketch (Wi-Fi + RS485 Modbus read +
+  HTTP(S) POST). Confirm the RS485 register map/count, scaling, and baud against
+  the exact sensor documentation before relying on its readings.
 - `send_npk_example.ino` is the smaller HTTP helper only, if you prefer to keep your own RS485
   reading code and just call `sendSensorData(...)` with real values.
 
@@ -64,9 +85,13 @@ Never invent values for testing in production code.
 
 ## MQ-137 later
 
-The current firmware reads only the 7-in-1 RS485 sensor. When the MQ-137 is installed:
+The current firmware reads only the 7-in-1 RS485 sensor. The MQ-137 is not
+installed, so ammonia remains unavailable/offline and is not included in
+uploads. When it is installed:
 
-1. Connect its analog output to an ESP32 ADC input through a voltage divider.
+1. Connect its analog output to GPIO34 through a voltage divider that keeps
+   the ESP32 input within its safe range (the documented 10k/15k divider puts
+   10k between AO and GPIO34, and 15k between GPIO34 and GND).
 2. Calibrate the sensor and convert to ppm using your calibration curve.
 3. Pass the calibrated ppm as the optional eighth argument to `sendSensorData(...)`.
 4. Leave it as `nullptr` until then; NPK transmissions must continue to work.
